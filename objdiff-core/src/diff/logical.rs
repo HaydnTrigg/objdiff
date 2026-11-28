@@ -16,8 +16,12 @@
 //!   Registers that are not renamed (esp, the x87 register stack) count as dependencies, so
 //!   x87 instructions keep their order among themselves.
 //!
-//! Register values are tracked in instruction order without following branches, which is
-//! enough because both sides have the same shape wherever this matters.
+//! Register values are tracked in instruction order. Code after a return or an unconditional
+//! jump is reached only through branches, so when both sides branch there from the same
+//! earlier rows it starts from the registers at those branches (a register they disagree on
+//! comes from the join). Rows a loop branches back to, and jump table targets, keep the
+//! registers in instruction order, which is enough because both sides have the same shape
+//! wherever this matters.
 
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::ops::Range;
@@ -64,12 +68,14 @@ fn load<'a>(
         .collect()
 }
 
-/// Where a register's value comes from: the routine's caller, or the row (left-side index)
-/// that wrote it.
+/// Where a register's value comes from: the routine's caller, the row (left-side index)
+/// that wrote it, or the join at a row (left-side index) reached by branches that bring
+/// different values.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum Origin {
     Entry,
     Row(usize),
+    Join(usize),
 }
 
 #[derive(Debug, Copy, Clone)]
@@ -81,7 +87,7 @@ struct Def {
 
 const ENTRY: Def = Def { origin: Origin::Entry, consumed: false };
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Registers {
     defs: BTreeMap<u8, Def>,
     last_call: Option<usize>,
@@ -115,7 +121,7 @@ impl Registers {
                 self.last_call = Some(row);
             }
             LogicalFlowKind::Return => self.last_call = Some(row),
-            LogicalFlowKind::Normal | LogicalFlowKind::Branch => {}
+            LogicalFlowKind::Normal | LogicalFlowKind::Branch | LogicalFlowKind::Jump => {}
         }
         for write in &flow.writes {
             self.defs.insert(write.family, Def { origin: Origin::Row(row), consumed: false });
@@ -184,7 +190,7 @@ impl Logic<'_> {
 
     fn origin_eq(&self, l: Origin, r: Origin, l_family: u8, r_family: u8) -> bool {
         match (l, r) {
-            (Origin::Row(a), Origin::Row(b)) => a == b,
+            (Origin::Row(a), Origin::Row(b)) | (Origin::Join(a), Origin::Join(b)) => a == b,
             (Origin::Entry, Origin::Entry) => {
                 l_family == r_family
                     || (self.abi.callee_saved.contains(&l_family)
@@ -214,7 +220,7 @@ impl Logic<'_> {
         let boundary: &[u8] = match l.kind {
             LogicalFlowKind::Call => self.abi.call_registers,
             LogicalFlowKind::Return => self.abi.return_registers,
-            LogicalFlowKind::Normal | LogicalFlowKind::Branch => &[],
+            LogicalFlowKind::Normal | LogicalFlowKind::Branch | LogicalFlowKind::Jump => &[],
         };
         boundary.iter().all(|&family| {
             let (pl, pr) = (ls.pending(family), rs.pending(family));
@@ -225,10 +231,31 @@ impl Logic<'_> {
     /// Walk the rows in left order with right row `partner[i]` against left row `i`; returns
     /// which left rows match.
     fn simulate(&self, partner: &[usize], left_of: &[usize]) -> Vec<bool> {
+        let n = partner.len();
         let mut ls = Registers::default();
         let mut rs = Registers::default();
-        let mut equal = vec![false; partner.len()];
+        // The registers at each branch (by the side's own row), for the rows it jumps to
+        let mut left_at_branch = vec![None; n];
+        let mut right_at_branch = vec![None; n];
+        let (left_after_jump, right_after_jump) = (after_jump(&self.left), after_jump(&self.right));
+        let mut equal = vec![false; n];
         for (i, &j) in partner.iter().enumerate() {
+            // Code after a return or jump is only reached through branches: it sees their
+            // registers, when both sides branch there from the same rows
+            if j == i && left_after_jump[i] && right_after_jump[j] {
+                let left_from = branch_sources(&self.left_rows[i], i, |s| s);
+                let right_from = branch_sources(&self.right_rows[j], j, |s| left_of[s]);
+                if !left_from.is_empty()
+                    && left_from == right_from
+                    && let (Some(l), Some(r)) = (
+                        join(&self.left_rows[i], &left_at_branch, i, i),
+                        join(&self.right_rows[j], &right_at_branch, j, i),
+                    )
+                {
+                    ls = l;
+                    rs = r;
+                }
+            }
             let (l, r) = (&self.left[i], &self.right[j]);
             if let (Some(l), Some(r)) = (l, r) {
                 equal[i] =
@@ -239,6 +266,12 @@ impl Logic<'_> {
             }
             if let Some(r) = r {
                 rs.apply(i, &r.flow, &self.abi);
+            }
+            if self.left_rows[i].branch_to.is_some() {
+                left_at_branch[i] = Some(ls.clone());
+            }
+            if self.right_rows[j].branch_to.is_some() {
+                right_at_branch[j] = Some(rs.clone());
             }
         }
         equal
@@ -402,6 +435,69 @@ impl Logic<'_> {
         let mut used = vec![false; range.len()];
         search(self, &range, identity, &mut order, &mut used).then_some(order)
     }
+}
+
+/// For each row of one side: the instruction before it (on that side) is a return or an
+/// unconditional jump, so it is reached only through branches.
+fn after_jump(side: &[Option<Ins>]) -> Vec<bool> {
+    let mut out = vec![false; side.len()];
+    let mut ended = false;
+    for (t, ins) in side.iter().enumerate() {
+        if let Some(ins) = ins {
+            out[t] = ended;
+            ended = matches!(ins.flow.kind, LogicalFlowKind::Return | LogicalFlowKind::Jump);
+        }
+    }
+    out
+}
+
+/// The rows (of the row's own side) that branch to `row`, through `map` (to left-side
+/// indices), sorted. Empty when one of them comes after `own` (a loop): the registers at that
+/// branch are not known yet.
+fn branch_sources(
+    row: &InstructionDiffRow,
+    own: usize,
+    map: impl Fn(usize) -> usize,
+) -> Vec<usize> {
+    let sources = row.branch_from.iter().flat_map(|from| &from.ins_idx).map(|&src| src as usize);
+    if sources.clone().any(|src| src >= own) {
+        return Vec::new();
+    }
+    let mut out = sources.map(map).collect::<Vec<_>>();
+    out.sort_unstable();
+    out
+}
+
+/// The registers at `row` (row `own` of its side, left-side index `at`) when it is reached
+/// only through branches: those of the earlier branches to it, a register that differs
+/// between them coming from the join. None when no earlier branch jumps there (a loop head
+/// or a jump table target): the walk then keeps the registers in instruction order.
+fn join(
+    row: &InstructionDiffRow,
+    at_branch: &[Option<Registers>],
+    own: usize,
+    at: usize,
+) -> Option<Registers> {
+    let from = row.branch_from.as_ref()?;
+    let states = from
+        .ins_idx
+        .iter()
+        .map(|&src| src as usize)
+        .filter(|&src| src < own)
+        .filter_map(|src| at_branch.get(src).and_then(Option::as_ref))
+        .collect::<Vec<_>>();
+    let (first, rest) = states.split_first()?;
+    let mut joined = (*first).clone();
+    for state in rest {
+        let families = joined.defs.keys().chain(state.defs.keys()).copied().collect::<Vec<_>>();
+        for family in families {
+            let (a, b) = (joined.def(family), state.def(family));
+            let origin = if a.origin == b.origin { a.origin } else { Origin::Join(at) };
+            joined.defs.insert(family, Def { origin, consumed: a.consumed || b.consumed });
+        }
+        joined.last_call = joined.last_call.max(state.last_call);
+    }
+    Some(joined)
 }
 
 /// `a` changes something `b` reads or changes (a register, the memory, the flags), so the two

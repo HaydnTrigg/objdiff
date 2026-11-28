@@ -403,7 +403,10 @@ pub enum LogicalFlowKind {
     Normal,
     Call,
     Return,
+    /// A conditional (or other) branch: the next instruction also runs.
     Branch,
+    /// An unconditional jump: the next instruction is reached only through branches.
+    Jump,
 }
 
 /// The registers and memory an instruction reads and writes, for the logical diff.

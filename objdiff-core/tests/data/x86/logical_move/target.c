@@ -62,3 +62,26 @@ __declspec(naked) void stack(void) {
         ret
     }
 }
+
+/* Code after a return is reached through the branch: its registers are those at the jne, so
+   ebp / ebx renamed in the lea and its uses match although the pops come between */
+__declspec(naked) void after_return(void) {
+    __asm {
+        push ebx
+        push ebp
+        call g
+        lea ebp, [eax+4]
+        test eax, eax
+        jne L1
+        mov [ebp], al
+        pop ebp
+        pop ebx
+        ret
+    L1:
+        mov ecx, [ebp]
+        mov [ecx], eax
+        pop ebp
+        pop ebx
+        ret
+    }
+}

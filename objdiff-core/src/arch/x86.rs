@@ -443,6 +443,10 @@ impl Arch for ArchX86 {
         let mut decoder = self.decoder(resolved.code, resolved.ins_ref.address);
         let mut instruction = Instruction::default();
         decoder.decode_out(&mut instruction);
+        if is_no_op(&instruction) {
+            // Alignment padding: reads and changes nothing
+            return Ok(flow);
+        }
         let mut factory = InstructionInfoFactory::new();
         let info = factory.info(&instruction);
 
@@ -450,6 +454,7 @@ impl Arch for ArchX86 {
             FlowControl::Next => LogicalFlowKind::Normal,
             FlowControl::Call | FlowControl::IndirectCall => LogicalFlowKind::Call,
             FlowControl::Return => LogicalFlowKind::Return,
+            FlowControl::UnconditionalBranch | FlowControl::IndirectBranch => LogicalFlowKind::Jump,
             _ => LogicalFlowKind::Branch,
         };
         flow.reads_flags = instruction.rflags_read() != 0;
@@ -646,6 +651,32 @@ fn logical_register(reg: Register) -> Option<LogicalRegister> {
 fn push_logical(out: &mut Vec<LogicalRegister>, reg: Register) {
     if let Some(reg) = logical_register(reg) {
         out.push(reg);
+    }
+}
+
+/// `nop`, and the padding forms that leave a 32-bit register as it is: `lea ecx, [ecx]`,
+/// `lea esp, [esp+0]`, `mov edi, edi`, `xchg eax, eax`.
+fn is_no_op(instruction: &Instruction) -> bool {
+    let reg32 = |r: Register| r.size() == 4;
+    match instruction.mnemonic() {
+        Mnemonic::Nop => true,
+        Mnemonic::Lea => {
+            instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Memory
+                && reg32(instruction.op0_register())
+                && instruction.memory_base() == instruction.op0_register()
+                && instruction.memory_index() == Register::None
+                && instruction.memory_displacement64() == 0
+                && instruction.segment_prefix() == Register::None
+        }
+        Mnemonic::Mov | Mnemonic::Xchg => {
+            instruction.op_count() == 2
+                && instruction.op0_kind() == OpKind::Register
+                && instruction.op1_kind() == OpKind::Register
+                && reg32(instruction.op0_register())
+                && instruction.op0_register() == instruction.op1_register()
+        }
+        _ => false,
     }
 }
 
@@ -890,6 +921,17 @@ mod test {
         // call rel32 / ret
         assert_eq!(flow(&[0xe8, 0, 0, 0, 0]).kind, LogicalFlowKind::Call);
         assert_eq!(flow(&[0xc3]).kind, LogicalFlowKind::Return);
+        // padding: nop, lea ecx, [ecx], lea esp, [esp], mov edi, edi
+        for code in [&[0x90][..], &[0x8d, 0x49, 0x00], &[0x8d, 0x64, 0x24, 0x00], &[0x8b, 0xff]] {
+            let f = flow(code);
+            assert!(f.reads.is_empty() && f.writes.is_empty(), "{code:x?}");
+            assert!(f.fixed_reads.is_empty() && f.fixed_writes.is_empty(), "{code:x?}");
+        }
+        // lea ecx, [ecx+4] is not padding
+        assert_eq!(flow(&[0x8d, 0x49, 0x04]).writes, [reg(REG_ECX, PART_32)]);
+        // jmp rel8 / jne rel8
+        assert_eq!(flow(&[0xeb, 0x00]).kind, LogicalFlowKind::Jump);
+        assert_eq!(flow(&[0x75, 0x00]).kind, LogicalFlowKind::Branch);
     }
 
     #[test]

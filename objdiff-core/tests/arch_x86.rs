@@ -143,7 +143,8 @@ fn read_delphi_omf() {
 
 // Logical diff: a single instruction moved past instructions it does not depend on matches;
 // x87 instructions keep their order, and moves past a use of the moved register or of esp do
-// not match (data/x86/logical_move/*.c)
+// not match; code after a return takes its registers from the branch to it
+// (data/x86/logical_move/*.c)
 #[test]
 #[cfg(feature = "x86")]
 fn diff_x86_logical_move() {
@@ -181,4 +182,5 @@ fn diff_x86_logical_move() {
     assert!(percent("_fpu_order") < 100.0);
     assert!(percent("_dependent") < 100.0);
     assert!(percent("_stack") < 100.0);
+    assert_eq!(percent("_after_return"), 100.0);
 }
