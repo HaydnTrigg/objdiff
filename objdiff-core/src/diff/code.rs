@@ -376,6 +376,47 @@ pub(crate) fn reloc_eq(
     }
 }
 
+/// One side branches through a relocation (`reloc_ins`), the other with a plain displacement
+/// to `branch_dest` (`branch_ins`). Equal when the relocation's symbol is in the instruction's
+/// own section and the displacement lands at the same offset of a symbol of the other side's
+/// own section with the same name. The name is always checked (also with
+/// `function_reloc_diffs_name_address` off): a branch to another label is a different branch.
+///
+/// This is the shape of a compiled object against a delinked or split target: the compiler
+/// resolves a branch to a label of the same section itself (no relocation; MSVC `$Lnnn` labels
+/// in `.text$x`), while the target, cut into one symbol per label, keeps the branch as a
+/// relocation to the label's symbol with a zero displacement.
+pub(crate) fn branch_dest_reloc_eq(
+    reloc_obj: &Object,
+    reloc_ins: ResolvedInstructionRef,
+    branch_obj: &Object,
+    branch_ins: ResolvedInstructionRef,
+    branch_dest: u64,
+    reloc_is_left: bool,
+) -> bool {
+    let Some(reloc) = reloc_ins.relocation else { return false };
+    if reloc.symbol.section != Some(reloc_ins.section_index) {
+        return false;
+    }
+    let Some(dest) = reloc_obj.arch.branch_relocation_dest(reloc_ins, reloc) else {
+        return false;
+    };
+    let offset = dest.wrapping_sub(reloc.symbol.address);
+    branch_obj.symbols.iter().any(|symbol| {
+        if symbol.section != Some(branch_ins.section_index)
+            || symbol.kind == SymbolKind::Section
+            || branch_dest < symbol.address
+            || branch_dest.wrapping_sub(symbol.address) != offset
+            || (offset != 0 && offset >= symbol.size)
+        {
+            return false;
+        }
+        let (left, right) =
+            if reloc_is_left { (reloc.symbol, symbol) } else { (symbol, reloc.symbol) };
+        symbol_name_matches(left, right)
+    })
+}
+
 fn arg_eq(
     left_obj: &Object,
     right_obj: &Object,
@@ -395,11 +436,17 @@ fn arg_eq(
             InstructionArg::Reloc => diff_config.relax_reloc_diffs(),
             _ => false,
         },
-        InstructionArg::Reloc => {
-            matches!(right_arg, InstructionArg::Reloc)
-                && reloc_eq(left_obj, right_obj, left_ins, right_ins, diff_config)
-        }
-        InstructionArg::BranchDest(_) => match right_arg {
+        InstructionArg::Reloc => match right_arg {
+            InstructionArg::Reloc => {
+                reloc_eq(left_obj, right_obj, left_ins, right_ins, diff_config)
+            }
+            // A branch through a relocation against the same branch as a plain displacement
+            InstructionArg::BranchDest(dest) => {
+                branch_dest_reloc_eq(left_obj, left_ins, right_obj, right_ins, *dest, true)
+            }
+            _ => false,
+        },
+        InstructionArg::BranchDest(dest) => match right_arg {
             // Compare dest instruction idx after diffing
             InstructionArg::BranchDest(_) => {
                 left_row.branch_to.as_ref().map(|b| b.ins_idx)
@@ -407,7 +454,10 @@ fn arg_eq(
             }
             // If relocations are relaxed, match if left is a constant and right is a reloc
             // Useful for instances where the target object is created without relocations
-            InstructionArg::Reloc => diff_config.relax_reloc_diffs(),
+            InstructionArg::Reloc => {
+                diff_config.relax_reloc_diffs()
+                    || branch_dest_reloc_eq(right_obj, right_ins, left_obj, left_ins, *dest, false)
+            }
             _ => false,
         },
     }

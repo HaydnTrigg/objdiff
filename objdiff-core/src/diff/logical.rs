@@ -30,7 +30,7 @@ use anyhow::{Context, Result};
 
 use super::{
     DiffObjConfig, InstructionDiffKind, InstructionDiffRow,
-    code::{PENALTY_REG_DIFF, reloc_eq},
+    code::{PENALTY_REG_DIFF, branch_dest_reloc_eq, reloc_eq},
 };
 use crate::{
     arch::{LogicalAbi, LogicalFlow, LogicalFlowKind},
@@ -181,9 +181,26 @@ impl Logic<'_> {
                     .and_then(|b| left_of.get(b.ins_idx as usize).copied());
                 left_target == right_target
             }
-            (InstructionArg::Value(_) | InstructionArg::BranchDest(_), InstructionArg::Reloc) => {
+            (InstructionArg::Reloc, InstructionArg::BranchDest(dest)) => branch_dest_reloc_eq(
+                self.left_obj,
+                l.resolved,
+                self.right_obj,
+                r.resolved,
+                *dest,
+                true,
+            ),
+            (InstructionArg::BranchDest(dest), InstructionArg::Reloc) => {
                 relax
+                    || branch_dest_reloc_eq(
+                        self.right_obj,
+                        r.resolved,
+                        self.left_obj,
+                        l.resolved,
+                        *dest,
+                        false,
+                    )
             }
+            (InstructionArg::Value(_), InstructionArg::Reloc) => relax,
             _ => false,
         })
     }

@@ -184,3 +184,51 @@ fn diff_x86_logical_move() {
     assert!(percent("_stack") < 100.0);
     assert_eq!(percent("_after_return"), 100.0);
 }
+
+// A branch through a relocation (delinked / split target) against the same branch as a plain
+// displacement (MSVC resolves a branch to a $L label of the same section itself): equal when
+// both land on the same offset of symbols with the same name; a branch to another label is
+// still a difference (data/x86/branch_reloc/gen.py)
+#[test]
+#[cfg(feature = "x86")]
+fn diff_x86_branch_reloc() {
+    let diff_config = diff::DiffObjConfig {
+        function_reloc_diffs_name_address: false,
+        function_reloc_diffs_logical: true,
+        ..Default::default()
+    };
+    let target = obj::read::parse(
+        include_object!("data/x86/branch_reloc/target.obj"),
+        &diff_config,
+        diff::DiffSide::Target,
+    )
+    .unwrap();
+    let base = obj::read::parse(
+        include_object!("data/x86/branch_reloc/base.obj"),
+        &diff_config,
+        diff::DiffSide::Base,
+    )
+    .unwrap();
+    for logical in [true, false] {
+        let diff_config =
+            diff::DiffObjConfig { function_reloc_diffs_logical: logical, ..diff_config.clone() };
+        let result = diff::diff_objs(
+            Some(&target),
+            Some(&base),
+            None,
+            &diff_config,
+            &diff::MappingConfig::default(),
+        )
+        .unwrap();
+        let left = result.left.unwrap();
+        let percent = |name: &str| {
+            let idx = target.symbols.iter().position(|s| s.name == name).unwrap();
+            left.symbols[idx].match_percent.unwrap()
+        };
+        for name in ["$L100", "$L101", "$L102", "$L201", "$L202"] {
+            assert_eq!(percent(name), 100.0, "{name} (logical {logical})");
+        }
+        // base's je goes to $L202, the target's to $L201
+        assert!(percent("$L200") < 100.0, "logical {logical}");
+    }
+}

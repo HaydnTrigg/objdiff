@@ -17,7 +17,7 @@ use crate::{
     diff::{DiffObjConfig, X86Formatter, display::InstructionPart},
     obj::{
         InstructionArg, InstructionArgValue, InstructionRef, Relocation, RelocationFlags,
-        ResolvedInstructionRef, Section, Symbol,
+        ResolvedInstructionRef, ResolvedRelocation, Section, Symbol,
     },
 };
 
@@ -207,6 +207,44 @@ impl Arch for ArchX86 {
             }
         }
         Ok(out)
+    }
+
+    fn branch_relocation_dest(
+        &self,
+        resolved: ResolvedInstructionRef,
+        reloc: ResolvedRelocation,
+    ) -> Option<u64> {
+        let ins = resolved.ins_ref;
+        let mut decoder = self.decoder(resolved.code, ins.address);
+        let mut instruction = Instruction::default();
+        decoder.decode_out(&mut instruction);
+        if !matches!(
+            instruction.op0_kind(),
+            OpKind::NearBranch16 | OpKind::NearBranch32 | OpKind::NearBranch64
+        ) {
+            return None;
+        }
+        // The relocation must be the instruction's displacement (its last bytes)
+        let end = ins.address + ins.size as u64;
+        let field = reloc.relocation.address;
+        if field <= ins.address || field + 4 != end {
+            return None;
+        }
+        let target = reloc.symbol.address.wrapping_add_signed(reloc.relocation.addend);
+        // COFF: the field gets S + A - (P + 4), so the branch lands on S + A.
+        // ELF: the field gets S + A - P, so the branch lands on S + A + 4.
+        match (&self.arch, reloc.relocation.flags) {
+            (Architecture::X86, RelocationFlags::Coff(pe::IMAGE_REL_I386_REL32))
+            | (Architecture::X86_64, RelocationFlags::Coff(pe::IMAGE_REL_AMD64_REL32)) => {
+                Some(target)
+            }
+            (Architecture::X86, RelocationFlags::Elf(elf::R_386_PC32 | elf::R_386_PLT32))
+            | (
+                Architecture::X86_64,
+                RelocationFlags::Elf(elf::R_X86_64_PC32 | elf::R_X86_64_PLT32),
+            ) => Some(target.wrapping_add(4)),
+            _ => None,
+        }
     }
 
     fn display_instruction(

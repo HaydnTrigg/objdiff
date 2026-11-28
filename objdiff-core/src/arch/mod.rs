@@ -461,6 +461,22 @@ pub trait Arch: Any + Debug + Send + Sync {
         diff_config: &DiffObjConfig,
     ) -> Result<Vec<InstructionRef>>;
 
+    /// The address a branch instruction jumps to when its target is the relocation `reloc`, in
+    /// the coordinates of the relocation symbol's section (symbol address + addend, adjusted
+    /// for how the relocation type counts from the field). None when the instruction is not a
+    /// direct branch through that relocation.
+    ///
+    /// Used to compare a branch through a relocation against the same branch encoded with a
+    /// plain displacement (a compiler resolves a branch to a label of the same section itself,
+    /// while a delinked or split target keeps a relocation to the label's symbol).
+    fn branch_relocation_dest(
+        &self,
+        _resolved: ResolvedInstructionRef,
+        _reloc: ResolvedRelocation,
+    ) -> Option<u64> {
+        None
+    }
+
     /// Format an instruction for display.
     ///
     /// Implementations should call the callback for each part of the instruction: usually the
